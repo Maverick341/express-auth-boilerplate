@@ -44,7 +44,6 @@ app.get("/api/v1/", (req, res) => {
 //router imports
 import healthCheckRouter from "./routes/healthcheck.routes.js";
 import authRouter from "./routes/auth.routes.js";
-import { env } from "./config/env.js";
 
 app.use("/api/v1/healthCheck", healthCheckRouter);
 app.use("/api/v1/auth", authRouter);

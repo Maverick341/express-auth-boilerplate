@@ -1,9 +1,12 @@
-import mongoose from "mongoose";
-import { env } from "../config/env";
+import { PrismaPg } from "@prisma/adapter-pg";
+import { PrismaClient } from "@prisma/client";
+import { env } from "../config/env.js";
 
-const connectDB = async () => {
-    await mongoose.connect(env.MONGO_URI);
-    console.log("MongoDB connected");
-};
+export const prisma = new PrismaClient({
+  adapter: new PrismaPg({ connectionString: env.DATABASE_URL }),
+});
 
-export default connectDB;
+export default async function connectDB() {
+  await prisma.$queryRaw`SELECT 1`;
+  console.log("PostgreSQL connected");
+}

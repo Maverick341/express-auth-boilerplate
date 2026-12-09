@@ -2,7 +2,14 @@ import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import axios from "axios";
 import { asyncHandler } from "../utils/async-handler.js";
-import { User } from "../models/user.models.js";
+import bcrypt from "bcryptjs";
+import { prisma } from "../db/db-connect.js";
+import {
+  generateAccessToken,
+  generateRefreshToken,
+  generateTemporaryToken,
+  toPublicUserJSON,
+} from "../utils/user-auth.js";
 import {
   sendMail,
   emailVerificationMailGenContent,
@@ -22,63 +29,22 @@ import { env } from "../config/env.js";
 const registerUser = asyncHandler(async (req, res) => {
   const { fullname, email, username, password } = req.body;
 
-  //validation
-  // registrationValidation(body);
-
-  if (
-    [fullname, email, username, password].some((field) => field?.trim() === "")
-  ) {
-    throw new ApiError(400, "All fields are required", {
-      code: ErrorCodes.MISSING_FIELDS,
-    });
-  }
-
-  const existingUser = await User.findOne({
-    $or: [{ username }, { email }],
+  const { unHashedToken, hashedToken, tokenExpiry } = generateTemporaryToken();
+  const user = await prisma.user.create({
+    data: {
+      fullname,
+      username: username.trim().toLowerCase(),
+      email: email.trim().toLowerCase(),
+      password: await bcrypt.hash(password, 10),
+      emailVerificationToken: hashedToken,
+      emailVerificationTokenExpiry: tokenExpiry,
+    },
   });
-  if (existingUser) {
-    throw new ApiError(400, "User with email or username already exists", {
-      code: ErrorCodes.USER_ALREADY_EXISTS,
-    });
-  }
 
-  // const avatarLocalPath = req.files?.avatar[0]?.path;
-
-  // if (!avatarLocalPath) {
-  //     throw new ApiError(400, "Avatar file is required", {
-  //         code: ErrorCodes.AVATAR_NOT_PROVIDED
-  //     })
-  // }
-
-  // const avatar = await uploadOnCloudinary(avatarLocalPath);
-
-  const user = await User.create({
-    fullname,
-    // avatar: {
-    //     url: avatar.url
-    // },
-    username: username.toLowerCase(),
-    email,
-    password,
-  });
-  console.log(user);
-
-  if (!user) {
-    throw new ApiError(404, "User not registered", {
-      code: ErrorCodes.USER_NOT_REGISTERED,
-    });
-  }
-
-  const { unHashedToken, hashedToken, tokenExpiry } =
-    user.generateTemporaryToken();
-  console.log(hashedToken);
-
-  user.emailVerificationToken = hashedToken;
-  user.emailVerificationTokenExpiry = tokenExpiry;
-
-  await user.save();
-
-  const verificationUrl = `${env.BASE_URL}api/v1/users/verifyEmail/${unHashedToken}`;
+  const verificationUrl = new URL(
+    `/api/v1/auth/verifyEmail/${unHashedToken}`,
+    env.BASE_URL,
+  ).href;
 
   await sendMail({
     email: user.email,
@@ -91,7 +57,7 @@ const registerUser = asyncHandler(async (req, res) => {
 
   const response = new ApiResponse(
     201,
-    user.toPublicUserJSON(),
+    toPublicUserJSON(user),
     "User registered successfully. Please verify your email now.",
   );
 
@@ -107,7 +73,9 @@ const loginUser = asyncHandler(async (req, res) => {
     });
   }
 
-  const user = await User.findOne({ email });
+  const user = await prisma.user.findUnique({
+    where: { email: email.trim().toLowerCase() },
+  });
 
   if (!user) {
     throw new ApiError(400, "Invalid email or password", {
@@ -121,9 +89,8 @@ const loginUser = asyncHandler(async (req, res) => {
     });
   }
 
-  const isMatch = await user.comparePassword(password);
-
-  console.log(isMatch);
+  const isMatch =
+    user.password && (await bcrypt.compare(password, user.password));
 
   if (!isMatch) {
     throw new ApiError(400, "Invalid password", {
@@ -131,12 +98,13 @@ const loginUser = asyncHandler(async (req, res) => {
     });
   }
 
-  const accessToken = user.generateAccessToken();
-  const refreshToken = user.generateRefreshToken();
+  const accessToken = generateAccessToken(user);
+  const refreshToken = generateRefreshToken(user);
 
-  user.refreshToken = refreshToken;
-
-  await user.save();
+  await prisma.user.update({
+    where: { id: user.id },
+    data: { refreshToken },
+  });
 
   res.cookie("accessToken", accessToken, {
     httpOnly: true,
@@ -152,7 +120,7 @@ const loginUser = asyncHandler(async (req, res) => {
 
   const response = new ApiResponse(
     201,
-    user.toPublicUserJSON(),
+    toPublicUserJSON(user),
     "Login successful",
   );
 
@@ -167,17 +135,25 @@ const logoutUser = asyncHandler(async (req, res) => {
     });
   }
 
-  const refreshDecoded = jwt.verify(token, env.REFRESH_TOKEN_SECRET);
-
-  const user = await User.findOne({ _id: refreshDecoded._id });
-
-  if (!user) {
+  let decoded;
+  try {
+    decoded = jwt.verify(token, env.REFRESH_TOKEN_SECRET);
+  } catch {
     throw new ApiError(401, "Unauthorized Access", {
       code: ErrorCodes.UNAUTHORIZED_ACCESS,
     });
   }
 
-  user.refreshToken = null;
+  if (typeof decoded?._id !== "string") {
+    throw new ApiError(401, "Unauthorized Access", {
+      code: ErrorCodes.UNAUTHORIZED_ACCESS,
+    });
+  }
+
+  await prisma.user.updateMany({
+    where: { id: decoded._id, refreshToken: token },
+    data: { refreshToken: null },
+  });
 
   res.cookie("accessToken", "", {
     httpOnly: true,
@@ -194,7 +170,6 @@ const logoutUser = asyncHandler(async (req, res) => {
 
 const verifyEmail = asyncHandler(async (req, res) => {
   const { token } = req.params;
-  console.log(token);
 
   if (!token) {
     throw new ApiError(400, "Token is missing", {
@@ -204,9 +179,16 @@ const verifyEmail = asyncHandler(async (req, res) => {
 
   const hashedToken = crypto.createHash("sha256").update(token).digest("hex");
 
-  const user = await User.findOne({
-    emailVerificationToken: hashedToken,
-    emailVerificationTokenExpiry: { $gt: Date.now() },
+  const [user] = await prisma.user.updateManyAndReturn({
+    where: {
+      emailVerificationToken: hashedToken,
+      emailVerificationTokenExpiry: { gt: new Date() },
+    },
+    data: {
+      isEmailVerified: true,
+      emailVerificationToken: null,
+      emailVerificationTokenExpiry: null,
+    },
   });
 
   if (!user) {
@@ -215,35 +197,9 @@ const verifyEmail = asyncHandler(async (req, res) => {
     });
   }
 
-  if (user.emailVerificationTokenExpiry < Date.now()) {
-    throw new ApiError(400, "Token has expired", {
-      code: ErrorCodes.TOKEN_EXPIRED,
-    });
-  }
-
-  if (user.isVerified) {
-    return res
-      .status(200)
-      .json(
-        new ApiResponse(
-          200,
-          user.toPublicUserJSON(),
-          "Your email is already verified.",
-        ),
-      );
-  }
-
-  user.isEmailVerified = true;
-  user.emailVerificationToken = undefined;
-  user.emailVerificationTokenExpiry = undefined;
-
-  await user.save();
-
-  console.log("User is verified");
-
   const response = new ApiResponse(
     201,
-    user.toPublicUserJSON(),
+    toPublicUserJSON(user),
     "User account is verified",
   );
 
@@ -253,7 +209,9 @@ const verifyEmail = asyncHandler(async (req, res) => {
 const resendVerificationEmail = asyncHandler(async (req, res) => {
   const { email } = req.body;
 
-  const user = await User.findOne({ email });
+  const user = await prisma.user.findUnique({
+    where: { email: email.trim().toLowerCase() },
+  });
   if (!user) {
     throw new ApiError(
       400,
@@ -276,16 +234,30 @@ const resendVerificationEmail = asyncHandler(async (req, res) => {
     );
   }
 
-  const { unHashedToken, hashedToken, tokenExpiry } =
-    user.generateTemporaryToken();
-  console.log(hashedToken);
+  const { unHashedToken, hashedToken, tokenExpiry } = generateTemporaryToken();
+  const { count } = await prisma.user.updateMany({
+    where: { id: user.id, isEmailVerified: false },
+    data: {
+      emailVerificationToken: hashedToken,
+      emailVerificationTokenExpiry: tokenExpiry,
+    },
+  });
+  if (!count) {
+    return res
+      .status(200)
+      .json(
+        new ApiResponse(
+          200,
+          { isEmailVerified: true },
+          "Your email is already verified. Please log in",
+        ),
+      );
+  }
 
-  user.emailVerificationToken = hashedToken;
-  user.emailVerificationTokenExpiry = tokenExpiry;
-
-  await user.save({ validateBeforeSave: false });
-
-  const verificationUrl = `${env.BASE_URL}api/v1/users/verifyEmail/${unHashedToken}`;
+  const verificationUrl = new URL(
+    `/api/v1/auth/verifyEmail/${unHashedToken}`,
+    env.BASE_URL,
+  ).href;
 
   await sendMail({
     email: user.email,
@@ -298,7 +270,7 @@ const resendVerificationEmail = asyncHandler(async (req, res) => {
 
   const response = new ApiResponse(
     201,
-    user.toPublicUserJSON(),
+    toPublicUserJSON(user),
     "Verification email sent successfully, check your registered email inbox",
   );
 
@@ -322,7 +294,12 @@ const refreshAccessToken = asyncHandler(async (req, res) => {
     });
   }
 
-  const user = await User.findById(decoded?._id).select("-password");
+  if (typeof decoded?._id !== "string") {
+    throw new ApiError(403, "Invalid or expired refresh token", {
+      code: ErrorCodes.REFRESH_TOKEN_INVALID,
+    });
+  }
+  const user = await prisma.user.findUnique({ where: { id: decoded._id } });
 
   if (!user) {
     throw new ApiError(404, "User not found", {
@@ -330,16 +307,18 @@ const refreshAccessToken = asyncHandler(async (req, res) => {
     });
   }
 
-  if (refreshToken !== user?.refreshToken) {
+  const newAccessToken = generateAccessToken(user);
+  const newRefreshToken = generateRefreshToken(user);
+
+  const { count } = await prisma.user.updateMany({
+    where: { id: user.id, refreshToken },
+    data: { refreshToken: newRefreshToken },
+  });
+  if (!count) {
     throw new ApiError(401, "Refresh token is expired or used", {
       code: ErrorCodes.REFRESH_TOKEN_EXPIRED,
     });
   }
-  const newAccessToken = await user.generateAccessToken();
-  const newRefreshToken = await user.generateRefreshToken();
-
-  user.refreshToken = newRefreshToken;
-  await user.save({ validateBeforeSave: false });
 
   const options = {
     httpOnly: true,
@@ -362,22 +341,28 @@ const refreshAccessToken = asyncHandler(async (req, res) => {
 const forgotPasswordRequest = asyncHandler(async (req, res) => {
   const { email } = req.body;
 
-  const user = await User.findOne({ email });
+  const user = await prisma.user.findUnique({
+    where: { email: email.trim().toLowerCase() },
+  });
   if (!user) {
     throw new ApiError(401, "Invalid Email. No user found", {
       code: ErrorCodes.USER_NOT_FOUND,
     });
   }
 
-  const { unHashedToken, hashedToken, tokenExpiry } =
-    user.generateTemporaryToken();
+  const { unHashedToken, hashedToken, tokenExpiry } = generateTemporaryToken();
+  await prisma.user.update({
+    where: { id: user.id },
+    data: {
+      forgotPasswordToken: hashedToken,
+      forgotPasswordTokenExpiry: tokenExpiry,
+    },
+  });
 
-  user.forgotPasswordToken = hashedToken;
-  user.forgotPasswordTokenExpiry = tokenExpiry;
-
-  await user.save();
-
-  const passwordResetUrl = `${env.BASE_URL}api/v1/auth/resetPassword/${unHashedToken}`;
+  const passwordResetUrl = new URL(
+    `/api/v1/auth/resetPassword/${unHashedToken}`,
+    env.BASE_URL,
+  ).href;
 
   await sendMail({
     email: user.email,
@@ -390,7 +375,7 @@ const forgotPasswordRequest = asyncHandler(async (req, res) => {
 
   const response = new ApiResponse(
     201,
-    user.toPublicUserJSON(),
+    toPublicUserJSON(user),
     "Reset password email sent. Please check your inbox.",
   );
 
@@ -399,11 +384,8 @@ const forgotPasswordRequest = asyncHandler(async (req, res) => {
 
 const changeCurrentPassword = asyncHandler(async (req, res) => {
   const { token } = req.params;
-  console.log(token);
 
   const { password, confPassword } = req.body;
-  console.log(password);
-  console.log(confPassword);
 
   if (password !== confPassword) {
     console.log("No match");
@@ -421,39 +403,27 @@ const changeCurrentPassword = asyncHandler(async (req, res) => {
 
   const hashedToken = crypto.createHash("sha256").update(token).digest("hex");
 
-  const user = await User.findOne({
-    forgotPasswordToken: hashedToken,
-    forgotPasswordTokenExpiry: { $gt: Date.now() },
+  const [user] = await prisma.user.updateManyAndReturn({
+    where: {
+      forgotPasswordToken: hashedToken,
+      forgotPasswordTokenExpiry: { gt: new Date() },
+    },
+    data: {
+      password: await bcrypt.hash(password, 10),
+      forgotPasswordToken: null,
+      forgotPasswordTokenExpiry: null,
+    },
   });
 
   if (!user) {
-    console.log("Token invalid");
     throw new ApiError(400, "Invalid or expired token", {
       code: ErrorCodes.TOKEN_INVALID,
     });
   }
 
-  if (user.forgotPasswordTokenExpiry < Date.now()) {
-    console.log("Token expired");
-    throw new ApiError(400, "Token has expired", {
-      code: ErrorCodes.TOKEN_EXPIRED,
-    });
-  }
-
-  console.log("Password Changed");
-
-  user.password = password;
-  user.forgotPasswordToken = undefined;
-  user.forgotPasswordTokenExpiry = undefined;
-
-  console.log("Password Changed");
-
-  await user.save();
-  console.log("Password Changed");
-
   const response = new ApiResponse(
     201,
-    user.toPublicUserJSON(),
+    toPublicUserJSON(user),
     "Password changed successfully",
   );
 
@@ -461,18 +431,15 @@ const changeCurrentPassword = asyncHandler(async (req, res) => {
 });
 
 const getCurrentUser = asyncHandler(async (req, res) => {
-  const targetUserId = req.params.userId || req.user._id;
+  const targetUserId = req.params.userId || req.user.id;
 
-  if (req.params.userId && req.user.role !== "admin") {
+  if (req.params.userId && req.user.role !== "ADMIN") {
     throw new ApiError(403, "Forbidden: You cannot view this user's data", {
       code: ErrorCodes.UNAUTHORIZED_ACCESS,
     });
   }
 
-  const user = await User.findById(targetUserId).select(
-    "-password -refreshToken -__v",
-  );
-  console.log(user);
+  const user = await prisma.user.findUnique({ where: { id: targetUserId } });
 
   if (!user) {
     throw new ApiError(400, "User not found", {
@@ -482,7 +449,7 @@ const getCurrentUser = asyncHandler(async (req, res) => {
 
   const response = new ApiResponse(
     201,
-    user.toPublicUserJSON(),
+    toPublicUserJSON(user),
     "Current User Shown",
   );
 
@@ -492,7 +459,7 @@ const getCurrentUser = asyncHandler(async (req, res) => {
 const updateAccountDetails = asyncHandler(async (req, res) => {
   const { username, fullname } = req.body;
 
-  const targetUserId = req.params.userId || req.user._id;
+  const targetUserId = req.params.userId || req.user.id;
 
   if (!username || !fullname) {
     throw new ApiError(400, "All fields are required", {
@@ -500,54 +467,23 @@ const updateAccountDetails = asyncHandler(async (req, res) => {
     });
   }
 
-  if (req.params.userId && req.user.role !== "admin") {
+  if (req.params.userId && req.user.role !== "ADMIN") {
     throw new ApiError(403, "Forbidden: Not authorized to update this user", {
       code: ErrorCodes.UNAUTHORIZED_ACCESS,
     });
   }
 
-  const updates = {};
-
-  if (username) {
-    const existingUser = await User.findOne({
-      username,
-      _id: { $ne: targetUserId },
-    });
-    if (existingUser) {
-      throw new ApiError(400, "User with email or username already exists", {
-        code: ErrorCodes.USER_ALREADY_EXISTS,
-      });
-    }
-    updates.username = username;
-  }
-
-  if (fullname) {
-    updates.fullname = fullname;
-  }
-
-  if (Object.keys(updates).length === 0) {
-    throw new ApiError(400, "At least one field must be provided", {
-      code: ErrorCodes.MISSING_FIELDS,
-    });
-  }
-
-  const updatedUser = await User.findByIdAndUpdate(
-    targetUserId,
-    {
-      $set: { username, fullname },
-    },
-    {
-      new: true,
-      runValidators: true,
-    },
-  ).select("-password");
+  const updatedUser = await prisma.user.update({
+    where: { id: targetUserId },
+    data: { username: username.trim().toLowerCase(), fullname },
+  });
 
   return res
     .status(200)
     .json(
       new ApiResponse(
         200,
-        updatedUser.toPublicUserJSON(),
+        toPublicUserJSON(updatedUser),
         "Account details updated successfully",
       ),
     );
@@ -564,32 +500,23 @@ const updateUserAvatar = asyncHandler(async (req, res) => {
 
   const avatar = await uploadOnCloudinary(avatarLocalPath);
 
-  const user = await User.findByIdAndUpdate(
-    req.user?._id,
-    {
-      $set: {
-        avatar: {
-          url: avatar.url,
-        },
-      },
-    },
-    { new: true },
-  ).select("-password");
+  const user = await prisma.user.update({
+    where: { id: req.user.id },
+    data: { avatarUrl: avatar.url },
+  });
 
   return res
     .status(200)
     .json(
       new ApiResponse(
         200,
-        user.toPublicUserJSON(),
+        toPublicUserJSON(user),
         "Avatar image updated successfully",
       ),
     );
 });
 
 const googleLogin = asyncHandler(async (req, res) => {
-  console.log("Google Login triggered");
-
   const token = req.cookies.accessToken;
   if (token) {
     throw new ApiError(
@@ -650,8 +577,7 @@ const googleCallback = asyncHandler(async (req, res) => {
     },
   );
 
-  const { id_token, googleAccessToken, googleRefreshToken } =
-    tokenResponse.data;
+  const { id_token } = tokenResponse.data;
   if (!id_token) {
     throw new ApiError(400, "Missing ID token from Google", {
       code: ErrorCodes.MISSING_ID_TOKEN,
@@ -671,9 +597,12 @@ const googleCallback = asyncHandler(async (req, res) => {
     });
   }
 
-  const googleProfilePic = decodedToken.picture.replace(/=s\d+-c$/, "=s256-c");
+  const googleProfilePic = decodedToken.picture?.replace(/=s\d+-c$/, "=s256-c");
 
-  let user = await User.findOne({ email: decodedToken.email });
+  const email = decodedToken.email.trim().toLowerCase();
+  const user =
+    (await prisma.user.findUnique({ where: { googleId: decodedToken.sub } })) ??
+    (await prisma.user.findUnique({ where: { email } }));
   if (!user) {
     const tempToken = jwt.sign(
       {
@@ -681,7 +610,6 @@ const googleCallback = asyncHandler(async (req, res) => {
         email: decodedToken.email,
         name: decodedToken.name,
         url: googleProfilePic,
-        googleRefreshToken: googleRefreshToken || null,
       },
       env.TEMP_TOKEN_SECRET,
       { expiresIn: "5m" },
@@ -694,41 +622,13 @@ const googleCallback = asyncHandler(async (req, res) => {
     });
 
     return res.redirect(`${env.CLIENT_URL}/complete-profile`);
-
-    // return res.redirect(`${env.CLIENT_URL}/complete-profile?token=${tempToken}`);
   } else {
-    let modified = false;
-
-    if (!user.googleId) {
-      user.googleId = decodedToken.sub;
-      modified = true;
-    }
-
-    if (googleRefreshToken && user.refreshToken !== googleRefreshToken) {
-      user.refreshToken = googleRefreshToken;
-      modified = true;
-    }
-
-    if (modified) {
-      await user.save();
-    }
-
-    // Generate our own JWT access and refresh tokens for the user
-    const accessToken = jwt.sign(
-      { _id: user._id, email: user.email },
-      env.ACCESS_TOKEN_SECRET,
-      {
-        expiresIn: env.ACCESS_TOKEN_EXPIRY,
-      },
-    );
-
-    const refreshToken = jwt.sign(
-      { _id: user._id, email: user.email },
-      env.REFRESH_TOKEN_SECRET,
-      {
-        expiresIn: env.REFRESH_TOKEN_EXPIRY,
-      },
-    );
+    const accessToken = generateAccessToken(user);
+    const refreshToken = generateRefreshToken(user);
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { googleId: user.googleId ?? decodedToken.sub, refreshToken },
+    });
 
     // Set the JWT tokens in a cookie
     res.cookie("accessToken", accessToken, {
@@ -745,7 +645,7 @@ const googleCallback = asyncHandler(async (req, res) => {
 
     const response = new ApiResponse(
       201,
-      user.toPublicUserJSON(),
+      toPublicUserJSON(user),
       "Google Login successful",
     );
 
@@ -755,39 +655,33 @@ const googleCallback = asyncHandler(async (req, res) => {
 
 const completeGoogleSignup = asyncHandler(async (req, res) => {
   const { username } = req.body;
-  const { email, googleId, name, url, googleRefreshToken } = req.tempUser;
+  const { email, googleId, name, url } = req.tempUser;
+
+  if (typeof username !== "string" || !username.trim()) {
+    throw new ApiError(400, "Username is required", {
+      code: ErrorCodes.MISSING_FIELDS,
+    });
+  }
 
   res.clearCookie("tempToken");
 
-  const existing = await User.findOne({ username });
-  if (existing)
-    throw new ApiError(409, "Username already taken", {
-      code: ErrorCodes.USER_ALREADY_EXISTS,
-    });
-
-  const user = await User.create({
-    username,
-    email,
-    googleId,
-    name,
-    avatar: {
-      url: url,
-      localpath: "",
+  const account = {
+    id: crypto.randomUUID(),
+    email: email.trim().toLowerCase(),
+    username: username.trim().toLowerCase(),
+  };
+  const accessToken = generateAccessToken(account);
+  const refreshToken = generateRefreshToken(account);
+  const user = await prisma.user.create({
+    data: {
+      ...account,
+      googleId,
+      fullname: name,
+      avatarUrl: url,
+      isEmailVerified: true,
+      refreshToken,
     },
-    refreshToken: googleRefreshToken || null,
   });
-
-  const accessToken = jwt.sign(
-    { _id: user._id, email: user.email },
-    env.ACCESS_TOKEN_SECRET,
-    { expiresIn: env.ACCESS_TOKEN_EXPIRY },
-  );
-
-  const refreshToken = jwt.sign(
-    { _id: user._id, email: user.email },
-    env.REFRESH_TOKEN_SECRET,
-    { expiresIn: env.REFRESH_TOKEN_EXPIRY },
-  );
 
   res.cookie("accessToken", accessToken, { httpOnly: true, maxAge: 3600000 });
   res.cookie("refreshToken", refreshToken, {
@@ -797,11 +691,10 @@ const completeGoogleSignup = asyncHandler(async (req, res) => {
 
   return res
     .status(201)
-    .json({ message: "Signup completed", user: user.toPublicUserJSON() });
+    .json({ message: "Signup completed", user: toPublicUserJSON(user) });
 });
 
 const githubLogin = asyncHandler(async (req, res) => {
-  console.log("Github Login triggered");
   const token = req.cookies.accessToken;
   if (token) {
     throw new ApiError(
@@ -883,56 +776,45 @@ const githubCallback = asyncHandler(async (req, res) => {
     userEmail = primaryEmail?.email || `${login}@github.com`;
   }
 
-  // Find or create user
-  let user = await User.findOne({ email: userEmail });
-  if (!user) {
-    let githubUsername = login;
-    const existingUser = await User.findOne({ username: login });
-
-    if (existingUser) {
-      const randomSuffix = crypto.randomUUID().slice(0, 5);
-      githubUsername = `${login}-${randomSuffix}`;
-    }
-
-    user = await User.create({
-      githubId: id,
-      username: githubUsername,
-      email: userEmail,
-      name: name || login,
-      avatar: {
-        url: userProfilePic,
-        localpath: "",
-      },
-    });
-  } else {
-    if (!user.githubId) {
-      user.githubId = id;
-    }
-
-    if (!user.username) {
-      const existingUser = await User.findOne({ username: login });
-      user.username = existingUser
-        ? `${login}-${crypto.randomUUID().slice(0, 5)}`
-        : login;
-    }
-
-    await user.save();
+  const githubId = String(id);
+  userEmail = userEmail.trim().toLowerCase();
+  const existingUser =
+    (await prisma.user.findUnique({ where: { githubId } })) ??
+    (await prisma.user.findUnique({ where: { email: userEmail } }));
+  let username = existingUser?.username ?? login.trim().toLowerCase();
+  if (
+    !existingUser &&
+    (await prisma.user.findUnique({ where: { username } }))
+  ) {
+    username = `${username}-${crypto.randomUUID().slice(0, 5)}`;
   }
 
-  // Generate JWT
-  const accessToken = jwt.sign(
-    { _id: user._id, email: user.email },
-    env.ACCESS_TOKEN_SECRET,
-    { expiresIn: env.ACCESS_TOKEN_EXPIRY },
-  );
-
-  const refreshToken = jwt.sign(
-    { _id: user._id, email: user.email },
-    env.REFRESH_TOKEN_SECRET,
-    {
-      expiresIn: env.REFRESH_TOKEN_EXPIRY,
-    },
-  );
+  const account = {
+    id: existingUser?.id ?? crypto.randomUUID(),
+    email: existingUser?.email ?? userEmail,
+    username,
+  };
+  const accessToken = generateAccessToken(account);
+  const refreshToken = generateRefreshToken(account);
+  const user = existingUser
+    ? await prisma.user.update({
+        where: { id: account.id },
+        data: {
+          githubId: existingUser.githubId ?? githubId,
+          username,
+          refreshToken,
+        },
+      })
+    : await prisma.user.create({
+        data: {
+          ...account,
+          githubId,
+          fullname: name || login,
+          avatarUrl: userProfilePic,
+          isEmailVerified: true,
+          refreshToken,
+        },
+      });
 
   res.cookie("accessToken", accessToken, {
     httpOnly: true,
@@ -949,7 +831,7 @@ const githubCallback = asyncHandler(async (req, res) => {
   return res
     .status(201)
     .json(
-      new ApiResponse(201, user.toPublicUserJSON(), "GitHub Login successful"),
+      new ApiResponse(201, toPublicUserJSON(user), "GitHub Login successful"),
     );
 });
 

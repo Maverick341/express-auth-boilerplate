@@ -18,7 +18,7 @@ A modular authentication boilerplate built with Express.js. Includes JWT-based a
 
 ### Tech Stack
 - Node.js + Express.js
-- MongoDB + Mongoose
+- PostgreSQL + Prisma ORM
 - JWT, bcrypt
 - Multer, Cloudinary
 - Nodemailer, Mailtrap
@@ -31,13 +31,13 @@ A modular authentication boilerplate built with Express.js. Includes JWT-based a
 
 ```
 project-root/
+├── prisma/
 ├── public/
 ├── src/
 │   ├── config/
 │   ├── controllers/
 │   ├── db/
 │   ├── middlewares/
-│   ├── models/
 │   ├── routes/
 │   ├── utils/
 │   ├── app.js
@@ -53,70 +53,25 @@ project-root/
 
 ### Getting Started
 
-1. Clone the repository:
+Use Node.js 20.19+, 22.12+, or 24+ and a running PostgreSQL instance with an empty database.
+
 ```bash
-git clone https://github.com/your-username/express-auth-boilerplate.git
-cd express-auth-boilerplate
+npm ci
+cp .env.sample .env
 ```
 
-2. Install dependencies:
+Set `DATABASE_URL` in `.env` to your PostgreSQL connection URL. Fill in the auth, mail, and Cloudinary settings, and point `BASE_URL` at the API so verification and reset links use the correct host.
+
 ```bash
-npm install
-```
-
-3. Configure environment variables:
-- Rename `.env.sample` to `.env` and fill out the following:
-
-```txt
-NODE_ENV=development
-
-PORT=your-port
-CLIENT_URL=your-frontend-url
-BASE_URL=your-frontend-base-url
-MONGO_URL=your-mongodb-cluster-url
-
-CORS_ORIGIN=*
-
-# Mailtrap SMTP Credentials (Replace with your actual Mailtrap details)
-MAILTRAP_SMTP_HOST=smtp.mailtrap.io
-MAILTRAP_SMTP_PORT=587
-MAILTRAP_SMTP_USER=your_mailtrap_username
-MAILTRAP_SMTP_PASS=your_mailtrap_password
-
-# Email Sender
-MAILTRAP_SENDEREMAIL=your_sender_email@example.com  # Use a verified email
-
-TEMP_TOKEN_SECRET=...
-
-ACCESS_TOKEN_SECRET=...
-ACCESS_TOKEN_EXPIRY=...
-REFRESH_TOKEN_SECRET=...
-REFRESH_TOKEN_EXPIRY=...
-
-# Google OAuth Credentials
-GOOGLE_CLIENT_ID=...
-GOOGLE_CLIENT_SECRET=...
-GOOGLE_REDIRECT_URI=...
-
-# Google JWKS (JSON Web Key Set) URL for JWT Validation
-GOOGLE_JWKS_URL=https://www.googleapis.com/oauth2/v3/certs
-
-GITHUB_CLIENT_ID=...
-GITHUB_CLIENT_SECRET=...
-GITHUB_REDIRECT_URI=...
-
-
-FORGOT_PASSWORD_REDIRECT_URL=...
-
-CLOUDINARY_CLOUD_NAME=...
-CLOUDINARY_API_KEY=...
-CLOUDINARY_API_SECRET=...
-```
-
-4. Run the development server:
-```bash
+npm run db:generate
+npm run db:deploy
 npm run dev
 ```
+
+`npm run db:migrate -- --name <change>` creates a development migration after a schema change. Run `npm run db:deploy` in the deployment environment before starting the app.
+
+The initial migration creates the PostgreSQL tables. Existing MongoDB users require a separate data import. Preserve their string IDs and bcrypt password hashes, flatten the avatar fields, map roles to `ADMIN` or `USER`, and assign unique usernames to any accounts missing one.
+
 ---
 ### API Endpoints
 

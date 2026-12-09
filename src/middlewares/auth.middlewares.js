@@ -1,16 +1,12 @@
 import jwt from "jsonwebtoken";
-import mongoose from "mongoose";
-import { User } from "../models/user.models.js";
+import { prisma } from "../db/db-connect.js";
 import { asyncHandler } from "../utils/async-handler.js";
 import { ErrorCodes } from "../utils/constants.js";
 import { ApiError } from "../utils/api-error.js";
 import { env } from "../config/env.js";
 
 export const isLoggedIn = asyncHandler(async (req, res, next) => {
-    console.log(req.cookies);
-
     const accessToken = req.cookies?.accessToken;
-    console.log(accessToken);
 
     if (!accessToken) {
         throw new ApiError(401, "Unauthorized request", {
@@ -34,14 +30,10 @@ export const isLoggedIn = asyncHandler(async (req, res, next) => {
         });
     }
 
-    if (!mongoose.Types.ObjectId.isValid(decodedToken._id)) {
-        throw new ApiError(401, "Invalid user ID in token", {
-            code: ErrorCodes.INVALID_ACCESS_TOKEN
-        });
-    }
-
-
-    const user = await User.findById(decodedToken?._id).select("-password -refreshToken");
+    const user = await prisma.user.findUnique({
+        where: { id: decodedToken._id },
+        select: { id: true, role: true },
+    });
 
     if (!user) {
         throw new ApiError(401, "User not found", {
@@ -54,7 +46,7 @@ export const isLoggedIn = asyncHandler(async (req, res, next) => {
 });
 
 export const isAdmin = (req, res, next) => {
-    if (req.user?.role !== "admin") {
+    if (req.user?.role !== "ADMIN") {
         throw new ApiError(403, "Admin access only", {
             code: ErrorCodes.UNAUTHORIZED_ACCESS
         });

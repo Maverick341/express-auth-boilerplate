@@ -16,7 +16,7 @@ const envSchema = z.object({
   CLIENT_URL: z.string().url(),
   BASE_URL: z.string().url(),
 
-  MONGO_URL: z.string().min(1, "MONGO_URL is required"),
+  DATABASE_URL: z.string().url().regex(/^postgres(ql)?:\/\//, "A PostgreSQL URL is required"),
 
   CORS_ORIGIN: z.string().default("*"),
 
