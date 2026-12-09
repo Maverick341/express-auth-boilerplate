@@ -3,7 +3,8 @@ import jwt from "jsonwebtoken";
 import axios from "axios";
 import { asyncHandler } from "../utils/async-handler.js";
 import bcrypt from "bcryptjs";
-import { prisma } from "../db/db-connect.js";
+import { db } from "../db/db-connect.js";
+import { Role } from "../generated/prisma/enums.ts";
 import {
   generateAccessToken,
   generateRefreshToken,
@@ -30,12 +31,12 @@ const registerUser = asyncHandler(async (req, res) => {
   const { fullname, email, username, password } = req.body;
 
   const { unHashedToken, hashedToken, tokenExpiry } = generateTemporaryToken();
-  const user = await prisma.user.create({
+  const user = await db.user.create({
     data: {
       fullname,
-      username: username.trim().toLowerCase(),
+      username,
       email: email.trim().toLowerCase(),
-      password: await bcrypt.hash(password, 10),
+      password,
       emailVerificationToken: hashedToken,
       emailVerificationTokenExpiry: tokenExpiry,
     },
@@ -73,7 +74,7 @@ const loginUser = asyncHandler(async (req, res) => {
     });
   }
 
-  const user = await prisma.user.findUnique({
+  const user = await db.user.findUnique({
     where: { email: email.trim().toLowerCase() },
   });
 
@@ -101,7 +102,7 @@ const loginUser = asyncHandler(async (req, res) => {
   const accessToken = generateAccessToken(user);
   const refreshToken = generateRefreshToken(user);
 
-  await prisma.user.update({
+  await db.user.update({
     where: { id: user.id },
     data: { refreshToken },
   });
@@ -150,7 +151,7 @@ const logoutUser = asyncHandler(async (req, res) => {
     });
   }
 
-  await prisma.user.updateMany({
+  await db.user.updateMany({
     where: { id: decoded._id, refreshToken: token },
     data: { refreshToken: null },
   });
@@ -179,7 +180,7 @@ const verifyEmail = asyncHandler(async (req, res) => {
 
   const hashedToken = crypto.createHash("sha256").update(token).digest("hex");
 
-  const [user] = await prisma.user.updateManyAndReturn({
+  const [user] = await db.user.updateManyAndReturn({
     where: {
       emailVerificationToken: hashedToken,
       emailVerificationTokenExpiry: { gt: new Date() },
@@ -209,7 +210,7 @@ const verifyEmail = asyncHandler(async (req, res) => {
 const resendVerificationEmail = asyncHandler(async (req, res) => {
   const { email } = req.body;
 
-  const user = await prisma.user.findUnique({
+  const user = await db.user.findUnique({
     where: { email: email.trim().toLowerCase() },
   });
   if (!user) {
@@ -235,7 +236,7 @@ const resendVerificationEmail = asyncHandler(async (req, res) => {
   }
 
   const { unHashedToken, hashedToken, tokenExpiry } = generateTemporaryToken();
-  const { count } = await prisma.user.updateMany({
+  const { count } = await db.user.updateMany({
     where: { id: user.id, isEmailVerified: false },
     data: {
       emailVerificationToken: hashedToken,
@@ -299,7 +300,7 @@ const refreshAccessToken = asyncHandler(async (req, res) => {
       code: ErrorCodes.REFRESH_TOKEN_INVALID,
     });
   }
-  const user = await prisma.user.findUnique({ where: { id: decoded._id } });
+  const user = await db.user.findUnique({ where: { id: decoded._id } });
 
   if (!user) {
     throw new ApiError(404, "User not found", {
@@ -310,7 +311,7 @@ const refreshAccessToken = asyncHandler(async (req, res) => {
   const newAccessToken = generateAccessToken(user);
   const newRefreshToken = generateRefreshToken(user);
 
-  const { count } = await prisma.user.updateMany({
+  const { count } = await db.user.updateMany({
     where: { id: user.id, refreshToken },
     data: { refreshToken: newRefreshToken },
   });
@@ -341,7 +342,7 @@ const refreshAccessToken = asyncHandler(async (req, res) => {
 const forgotPasswordRequest = asyncHandler(async (req, res) => {
   const { email } = req.body;
 
-  const user = await prisma.user.findUnique({
+  const user = await db.user.findUnique({
     where: { email: email.trim().toLowerCase() },
   });
   if (!user) {
@@ -351,7 +352,7 @@ const forgotPasswordRequest = asyncHandler(async (req, res) => {
   }
 
   const { unHashedToken, hashedToken, tokenExpiry } = generateTemporaryToken();
-  await prisma.user.update({
+  await db.user.update({
     where: { id: user.id },
     data: {
       forgotPasswordToken: hashedToken,
@@ -403,13 +404,13 @@ const changeCurrentPassword = asyncHandler(async (req, res) => {
 
   const hashedToken = crypto.createHash("sha256").update(token).digest("hex");
 
-  const [user] = await prisma.user.updateManyAndReturn({
+  const [user] = await db.user.updateManyAndReturn({
     where: {
       forgotPasswordToken: hashedToken,
       forgotPasswordTokenExpiry: { gt: new Date() },
     },
     data: {
-      password: await bcrypt.hash(password, 10),
+      password,
       forgotPasswordToken: null,
       forgotPasswordTokenExpiry: null,
     },
@@ -433,13 +434,13 @@ const changeCurrentPassword = asyncHandler(async (req, res) => {
 const getCurrentUser = asyncHandler(async (req, res) => {
   const targetUserId = req.params.userId || req.user.id;
 
-  if (req.params.userId && req.user.role !== "ADMIN") {
+  if (req.params.userId && req.user.role !== Role.ADMIN) {
     throw new ApiError(403, "Forbidden: You cannot view this user's data", {
       code: ErrorCodes.UNAUTHORIZED_ACCESS,
     });
   }
 
-  const user = await prisma.user.findUnique({ where: { id: targetUserId } });
+  const user = await db.user.findUnique({ where: { id: targetUserId } });
 
   if (!user) {
     throw new ApiError(400, "User not found", {
@@ -467,15 +468,15 @@ const updateAccountDetails = asyncHandler(async (req, res) => {
     });
   }
 
-  if (req.params.userId && req.user.role !== "ADMIN") {
+  if (req.params.userId && req.user.role !== Role.ADMIN) {
     throw new ApiError(403, "Forbidden: Not authorized to update this user", {
       code: ErrorCodes.UNAUTHORIZED_ACCESS,
     });
   }
 
-  const updatedUser = await prisma.user.update({
+  const updatedUser = await db.user.update({
     where: { id: targetUserId },
-    data: { username: username.trim().toLowerCase(), fullname },
+    data: { username, fullname },
   });
 
   return res
@@ -500,7 +501,7 @@ const updateUserAvatar = asyncHandler(async (req, res) => {
 
   const avatar = await uploadOnCloudinary(avatarLocalPath);
 
-  const user = await prisma.user.update({
+  const user = await db.user.update({
     where: { id: req.user.id },
     data: { avatarUrl: avatar.url },
   });
@@ -601,8 +602,8 @@ const googleCallback = asyncHandler(async (req, res) => {
 
   const email = decodedToken.email.trim().toLowerCase();
   const user =
-    (await prisma.user.findUnique({ where: { googleId: decodedToken.sub } })) ??
-    (await prisma.user.findUnique({ where: { email } }));
+    (await db.user.findUnique({ where: { googleId: decodedToken.sub } })) ??
+    (await db.user.findUnique({ where: { email } }));
   if (!user) {
     const tempToken = jwt.sign(
       {
@@ -625,7 +626,7 @@ const googleCallback = asyncHandler(async (req, res) => {
   } else {
     const accessToken = generateAccessToken(user);
     const refreshToken = generateRefreshToken(user);
-    await prisma.user.update({
+    await db.user.update({
       where: { id: user.id },
       data: { googleId: user.googleId ?? decodedToken.sub, refreshToken },
     });
@@ -672,13 +673,12 @@ const completeGoogleSignup = asyncHandler(async (req, res) => {
   };
   const accessToken = generateAccessToken(account);
   const refreshToken = generateRefreshToken(account);
-  const user = await prisma.user.create({
+  const user = await db.user.create({
     data: {
       ...account,
       googleId,
       fullname: name,
       avatarUrl: url,
-      isEmailVerified: true,
       refreshToken,
     },
   });
@@ -779,12 +779,12 @@ const githubCallback = asyncHandler(async (req, res) => {
   const githubId = String(id);
   userEmail = userEmail.trim().toLowerCase();
   const existingUser =
-    (await prisma.user.findUnique({ where: { githubId } })) ??
-    (await prisma.user.findUnique({ where: { email: userEmail } }));
+    (await db.user.findUnique({ where: { githubId } })) ??
+    (await db.user.findUnique({ where: { email: userEmail } }));
   let username = existingUser?.username ?? login.trim().toLowerCase();
   if (
     !existingUser &&
-    (await prisma.user.findUnique({ where: { username } }))
+    (await db.user.findUnique({ where: { username } }))
   ) {
     username = `${username}-${crypto.randomUUID().slice(0, 5)}`;
   }
@@ -797,7 +797,7 @@ const githubCallback = asyncHandler(async (req, res) => {
   const accessToken = generateAccessToken(account);
   const refreshToken = generateRefreshToken(account);
   const user = existingUser
-    ? await prisma.user.update({
+    ? await db.user.update({
         where: { id: account.id },
         data: {
           githubId: existingUser.githubId ?? githubId,
@@ -805,13 +805,12 @@ const githubCallback = asyncHandler(async (req, res) => {
           refreshToken,
         },
       })
-    : await prisma.user.create({
+    : await db.user.create({
         data: {
           ...account,
           githubId,
           fullname: name || login,
           avatarUrl: userProfilePic,
-          isEmailVerified: true,
           refreshToken,
         },
       });

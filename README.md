@@ -53,7 +53,7 @@ project-root/
 
 ### Getting Started
 
-Use Node.js 20.19+, 22.12+, or 24+ and a running PostgreSQL instance with an empty database.
+Use Node.js 22.18+ (22.x) or 24+ and a running PostgreSQL instance with an empty database.
 
 ```bash
 npm ci

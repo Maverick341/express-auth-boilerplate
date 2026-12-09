@@ -1,4 +1,4 @@
-import { Prisma } from "@prisma/client";
+import { Prisma } from "../generated/prisma/client.ts";
 import { ErrorCodes } from "../utils/constants.js";
 import { env } from "../config/env.js";
 import { ApiError } from "../utils/api-error.js";

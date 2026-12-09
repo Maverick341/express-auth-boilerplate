@@ -1,5 +1,6 @@
 import jwt from "jsonwebtoken";
-import { prisma } from "../db/db-connect.js";
+import { db } from "../db/db-connect.js";
+import { Role } from "../generated/prisma/enums.ts";
 import { asyncHandler } from "../utils/async-handler.js";
 import { ErrorCodes } from "../utils/constants.js";
 import { ApiError } from "../utils/api-error.js";
@@ -30,7 +31,7 @@ export const isLoggedIn = asyncHandler(async (req, res, next) => {
         });
     }
 
-    const user = await prisma.user.findUnique({
+    const user = await db.user.findUnique({
         where: { id: decodedToken._id },
         select: { id: true, role: true },
     });
@@ -46,7 +47,7 @@ export const isLoggedIn = asyncHandler(async (req, res, next) => {
 });
 
 export const isAdmin = (req, res, next) => {
-    if (req.user?.role !== "ADMIN") {
+    if (req.user?.role !== Role.ADMIN) {
         throw new ApiError(403, "Admin access only", {
             code: ErrorCodes.UNAUTHORIZED_ACCESS
         });
