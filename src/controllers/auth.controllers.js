@@ -411,6 +411,7 @@ const changeCurrentPassword = asyncHandler(async (req, res) => {
     },
     data: {
       password,
+      refreshToken: null,
       forgotPasswordToken: null,
       forgotPasswordTokenExpiry: null,
     },
