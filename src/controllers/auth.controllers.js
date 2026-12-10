@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import axios from "axios";
+import bcrypt from "bcryptjs";
 import { asyncHandler } from "../utils/async-handler.js";
 import { User } from "../models/user.models.js";
 import {
@@ -330,16 +331,17 @@ const refreshAccessToken = asyncHandler(async (req, res) => {
     });
   }
 
-  if (refreshToken !== user?.refreshToken) {
+  const newAccessToken = user.generateAccessToken();
+  const newRefreshToken = user.generateRefreshToken();
+  const { matchedCount } = await User.updateOne(
+    { _id: user._id, refreshToken },
+    { $set: { refreshToken: newRefreshToken } },
+  );
+  if (!matchedCount) {
     throw new ApiError(401, "Refresh token is expired or used", {
       code: ErrorCodes.REFRESH_TOKEN_EXPIRED,
     });
   }
-  const newAccessToken = await user.generateAccessToken();
-  const newRefreshToken = await user.generateRefreshToken();
-
-  user.refreshToken = newRefreshToken;
-  await user.save({ validateBeforeSave: false });
 
   const options = {
     httpOnly: true,
@@ -399,57 +401,26 @@ const forgotPasswordRequest = asyncHandler(async (req, res) => {
 
 const changeCurrentPassword = asyncHandler(async (req, res) => {
   const { token } = req.params;
-  console.log(token);
-
-  const { password, confPassword } = req.body;
-  console.log(password);
-  console.log(confPassword);
-
-  if (password !== confPassword) {
-    console.log("No match");
-    throw new ApiError(400, "Passwords do not match", {
-      code: ErrorCodes.PASSWORDS_DO_NOT_MATCH,
-    });
-  }
-
-  if (!token) {
-    console.log("Token missing");
-    throw new ApiError(400, "Token is missing", {
-      code: ErrorCodes.TOKEN_MISSING,
-    });
-  }
-
+  const { password } = req.body;
   const hashedToken = crypto.createHash("sha256").update(token).digest("hex");
-
-  const user = await User.findOne({
-    forgotPasswordToken: hashedToken,
-    forgotPasswordTokenExpiry: { $gt: Date.now() },
-  });
+  const hashedPassword = await bcrypt.hash(password, 10);
+  const user = await User.findOneAndUpdate(
+    {
+      forgotPasswordToken: hashedToken,
+      forgotPasswordTokenExpiry: { $gt: new Date() },
+    },
+    {
+      $set: { password: hashedPassword, refreshToken: null },
+      $unset: { forgotPasswordToken: "", forgotPasswordTokenExpiry: "" },
+    },
+    { new: true },
+  );
 
   if (!user) {
-    console.log("Token invalid");
     throw new ApiError(400, "Invalid or expired token", {
       code: ErrorCodes.TOKEN_INVALID,
     });
   }
-
-  if (user.forgotPasswordTokenExpiry < Date.now()) {
-    console.log("Token expired");
-    throw new ApiError(400, "Token has expired", {
-      code: ErrorCodes.TOKEN_EXPIRED,
-    });
-  }
-
-  console.log("Password Changed");
-
-  user.password = password;
-  user.forgotPasswordToken = undefined;
-  user.forgotPasswordTokenExpiry = undefined;
-
-  console.log("Password Changed");
-
-  await user.save();
-  console.log("Password Changed");
 
   const response = new ApiResponse(
     201,
@@ -587,9 +558,24 @@ const updateUserAvatar = asyncHandler(async (req, res) => {
     );
 });
 
-const googleLogin = asyncHandler(async (req, res) => {
-  console.log("Google Login triggered");
+const googleCookieOptions = {
+  httpOnly: true,
+  secure: env.NODE_ENV === "production",
+  sameSite: "lax",
+};
 
+function setGoogleSessionCookies(res, { accessToken, refreshToken }) {
+  res.cookie("accessToken", accessToken, {
+    ...googleCookieOptions,
+    maxAge: 3600000,
+  });
+  res.cookie("refreshToken", refreshToken, {
+    ...googleCookieOptions,
+    maxAge: 86400000,
+  });
+}
+
+const googleLogin = asyncHandler(async (req, res) => {
   const token = req.cookies.accessToken;
   if (token) {
     throw new ApiError(
@@ -606,33 +592,74 @@ const googleLogin = asyncHandler(async (req, res) => {
 
   // Store state and nonce in session cookies
   res.cookie("oauth_state", state, {
-    httpOnly: true,
+    ...googleCookieOptions,
     maxAge: 600000,
-    sameSite: "lax",
   });
   res.cookie("oauth_nonce", nonce, {
-    httpOnly: true,
+    ...googleCookieOptions,
     maxAge: 600000,
-    sameSite: "lax",
   });
 
-  const googleAuthUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${env.GOOGLE_CLIENT_ID}&redirect_uri=${env.GOOGLE_REDIRECT_URI}&response_type=code&scope=email%20profile%20openid&state=${state}&nonce=${nonce}`;
-
-  res.redirect(googleAuthUrl);
+  const params = new URLSearchParams({
+    client_id: env.GOOGLE_CLIENT_ID,
+    redirect_uri: env.GOOGLE_REDIRECT_URI,
+    response_type: "code",
+    scope: "email profile openid",
+    state,
+    nonce,
+  });
+  return res.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`);
 });
 
+function oauthAccountExists() {
+  return new ApiError(
+    409,
+    "An account already exists for this email. Sign in using your existing method.",
+    { code: ErrorCodes.OAUTH_ACCOUNT_EXISTS },
+  );
+}
+
+async function ensureOAuthEmailAvailable(email) {
+  if (await User.exists({ email })) {
+    throw oauthAccountExists();
+  }
+}
+
+async function startOAuthSession(user) {
+  const accessToken = user.generateAccessToken();
+  const refreshToken = user.generateRefreshToken();
+  user.refreshToken = refreshToken;
+  try {
+    await user.save();
+  } catch (error) {
+    if (error.code === 11000 && error.keyPattern?.email) {
+      throw oauthAccountExists();
+    }
+    throw error;
+  }
+  return { accessToken, refreshToken };
+}
+
 const googleCallback = asyncHandler(async (req, res) => {
-  const { code, state } = req.query;
+  const { code, state, error } = req.query;
   const savedState = req.cookies.oauth_state;
   const savedNonce = req.cookies.oauth_nonce;
 
-  res.clearCookie("oauth_state");
-  res.clearCookie("oauth_nonce");
+  res.clearCookie("oauth_state", googleCookieOptions);
+  res.clearCookie("oauth_nonce", googleCookieOptions);
 
   if (!state || !savedState || state !== savedState) {
     throw new ApiError(401, "Invalid state parameter", {
       code: ErrorCodes.INVALID_OAUTH_STATE,
     });
+  }
+
+  if (error || typeof code !== "string" || !code.trim()) {
+    throw new ApiError(
+      400,
+      error ? "Google sign-in was denied" : "Missing Google authorization code",
+      { code: ErrorCodes.INVALID_AUTH_CODE },
+    );
   }
 
   // Exchange code for Google tokens
@@ -650,8 +677,7 @@ const googleCallback = asyncHandler(async (req, res) => {
     },
   );
 
-  const { id_token, googleAccessToken, googleRefreshToken } =
-    tokenResponse.data;
+  const { id_token } = tokenResponse.data;
   if (!id_token) {
     throw new ApiError(400, "Missing ID token from Google", {
       code: ErrorCodes.MISSING_ID_TOKEN,
@@ -671,129 +697,84 @@ const googleCallback = asyncHandler(async (req, res) => {
     });
   }
 
-  const googleProfilePic = decodedToken.picture.replace(/=s\d+-c$/, "=s256-c");
+  const { sub: googleId, email: googleEmail, email_verified } = decodedToken;
+  if (typeof googleId !== "string" || !googleId.trim()) {
+    throw new ApiError(401, "Invalid ID token", {
+      code: ErrorCodes.INVALID_ID_TOKEN,
+    });
+  }
 
-  let user = await User.findOne({ email: decodedToken.email });
+  const user = await User.findOne({ googleId });
   if (!user) {
+    const email = typeof googleEmail === "string"
+      ? googleEmail.trim().toLowerCase()
+      : "";
+    if (email_verified !== true || !email) {
+      throw new ApiError(400, "Verify an email address on Google before signing up", {
+        code: ErrorCodes.OAUTH_VERIFIED_EMAIL_REQUIRED,
+      });
+    }
+
+    await ensureOAuthEmailAvailable(email);
     const tempToken = jwt.sign(
       {
-        googleId: decodedToken.sub,
-        email: decodedToken.email,
+        googleId,
+        email,
+        emailVerified: true,
         name: decodedToken.name,
-        url: googleProfilePic,
-        googleRefreshToken: googleRefreshToken || null,
+        url: decodedToken.picture?.replace(/=s\d+-c$/, "=s256-c"),
       },
       env.TEMP_TOKEN_SECRET,
       { expiresIn: "5m" },
     );
 
     res.cookie("tempToken", tempToken, {
-      httpOnly: true,
-      secure: env.NODE_ENV === "production",
-      maxAge: 5 * 60 * 1000, // 5 min
+      ...googleCookieOptions,
+      maxAge: 5 * 60 * 1000,
     });
 
     return res.redirect(`${env.CLIENT_URL}/complete-profile`);
-
-    // return res.redirect(`${env.CLIENT_URL}/complete-profile?token=${tempToken}`);
-  } else {
-    let modified = false;
-
-    if (!user.googleId) {
-      user.googleId = decodedToken.sub;
-      modified = true;
-    }
-
-    if (googleRefreshToken && user.refreshToken !== googleRefreshToken) {
-      user.refreshToken = googleRefreshToken;
-      modified = true;
-    }
-
-    if (modified) {
-      await user.save();
-    }
-
-    // Generate our own JWT access and refresh tokens for the user
-    const accessToken = jwt.sign(
-      { _id: user._id, email: user.email },
-      env.ACCESS_TOKEN_SECRET,
-      {
-        expiresIn: env.ACCESS_TOKEN_EXPIRY,
-      },
-    );
-
-    const refreshToken = jwt.sign(
-      { _id: user._id, email: user.email },
-      env.REFRESH_TOKEN_SECRET,
-      {
-        expiresIn: env.REFRESH_TOKEN_EXPIRY,
-      },
-    );
-
-    // Set the JWT tokens in a cookie
-    res.cookie("accessToken", accessToken, {
-      httpOnly: true,
-      secure: env.NODE_ENV === "production",
-      maxAge: 3600000, // 1 hour
-    });
-
-    res.cookie("refreshToken", refreshToken, {
-      httpOnly: true,
-      secure: env.NODE_ENV === "production",
-      maxAge: 86400000, // 24 hour
-    });
-
-    const response = new ApiResponse(
-      201,
-      user.toPublicUserJSON(),
-      "Google Login successful",
-    );
-
-    return res.status(response.statusCode).json(response);
   }
+
+  setGoogleSessionCookies(res, await startOAuthSession(user));
+  return res.redirect(new URL("/", env.CLIENT_URL).href);
 });
 
 const completeGoogleSignup = asyncHandler(async (req, res) => {
-  const { username } = req.body;
-  const { email, googleId, name, url, googleRefreshToken } = req.tempUser;
+  const username = typeof req.body.username === "string"
+    ? req.body.username.trim().toLowerCase()
+    : "";
+  const { email, emailVerified, googleId, name, url } = req.tempUser;
 
-  res.clearCookie("tempToken");
+  if (emailVerified !== true) {
+    throw new ApiError(401, "Restart Google sign-in to verify your email", {
+      code: ErrorCodes.OAUTH_VERIFIED_EMAIL_REQUIRED,
+    });
+  }
+  if (!username) {
+    throw new ApiError(400, "Username is required", {
+      code: ErrorCodes.MISSING_FIELDS,
+    });
+  }
 
-  const existing = await User.findOne({ username });
-  if (existing)
+  await ensureOAuthEmailAvailable(email);
+  if (await User.exists({ username })) {
     throw new ApiError(409, "Username already taken", {
       code: ErrorCodes.USER_ALREADY_EXISTS,
     });
+  }
 
-  const user = await User.create({
+  const user = new User({
     username,
     email,
     googleId,
-    name,
-    avatar: {
-      url: url,
-      localpath: "",
-    },
-    refreshToken: googleRefreshToken || null,
+    fullname: name,
+    ...(url && { avatar: { url, localpath: "" } }),
+    isEmailVerified: true,
   });
-
-  const accessToken = jwt.sign(
-    { _id: user._id, email: user.email },
-    env.ACCESS_TOKEN_SECRET,
-    { expiresIn: env.ACCESS_TOKEN_EXPIRY },
-  );
-
-  const refreshToken = jwt.sign(
-    { _id: user._id, email: user.email },
-    env.REFRESH_TOKEN_SECRET,
-    { expiresIn: env.REFRESH_TOKEN_EXPIRY },
-  );
-
-  res.cookie("accessToken", accessToken, { httpOnly: true, maxAge: 3600000 });
-  res.cookie("refreshToken", refreshToken, {
-    httpOnly: true,
-    maxAge: 86400000,
-  });
+  const session = await startOAuthSession(user);
+  res.clearCookie("tempToken", googleCookieOptions);
+  setGoogleSessionCookies(res, session);
 
   return res
     .status(201)
@@ -866,73 +847,52 @@ const githubCallback = asyncHandler(async (req, res) => {
     },
   });
 
-  const { id, login, email, name, avatar_url } = userInfo.data;
-
-  const userProfilePic =
-    avatar_url || `https://github.com/identicons/${login}.png`;
-
-  // GitHub sometimes doesn't return email, so you might need a second call:
-  let userEmail = email;
-  if (!userEmail) {
-    const emails = await axios.get("https://api.github.com/user/emails", {
-      headers: {
-        Authorization: `Bearer ${githubAccessToken}`,
-      },
+  const { id, login, name, avatar_url } = userInfo.data;
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new ApiError(401, "Invalid GitHub user ID", {
+      code: ErrorCodes.OAUTH_LOGIN_FAILED,
     });
-    const primaryEmail = emails.data.find((e) => e.primary && e.verified);
-    userEmail = primaryEmail?.email || `${login}@github.com`;
   }
 
-  // Find or create user
-  let user = await User.findOne({ email: userEmail });
+  const githubId = String(id);
+  let user = await User.findOne({ githubId });
   if (!user) {
-    let githubUsername = login;
-    const existingUser = await User.findOne({ username: login });
-
-    if (existingUser) {
-      const randomSuffix = crypto.randomUUID().slice(0, 5);
-      githubUsername = `${login}-${randomSuffix}`;
+    const { data: emails } = await axios.get("https://api.github.com/user/emails", {
+      headers: { Authorization: `Bearer ${githubAccessToken}` },
+    });
+    const verifiedEmails = emails.filter(
+      ({ email, verified }) =>
+        verified === true && typeof email === "string" && email.trim(),
+    );
+    const verifiedEmail =
+      verifiedEmails.find(({ primary }) => primary) ?? verifiedEmails[0];
+    if (!verifiedEmail) {
+      throw new ApiError(400, "Verify an email address on GitHub before signing up", {
+        code: ErrorCodes.OAUTH_VERIFIED_EMAIL_REQUIRED,
+      });
     }
 
-    user = await User.create({
-      githubId: id,
-      username: githubUsername,
-      email: userEmail,
-      name: name || login,
+    const email = verifiedEmail.email.trim().toLowerCase();
+    await ensureOAuthEmailAvailable(email);
+    let username = login.trim().toLowerCase();
+    if (await User.exists({ username })) {
+      username = `${username}-${crypto.randomUUID().slice(0, 5)}`;
+    }
+
+    user = new User({
+      githubId,
+      username,
+      email,
+      fullname: name || login,
       avatar: {
-        url: userProfilePic,
+        url: avatar_url || `https://github.com/identicons/${login}.png`,
         localpath: "",
       },
+      isEmailVerified: true,
     });
-  } else {
-    if (!user.githubId) {
-      user.githubId = id;
-    }
-
-    if (!user.username) {
-      const existingUser = await User.findOne({ username: login });
-      user.username = existingUser
-        ? `${login}-${crypto.randomUUID().slice(0, 5)}`
-        : login;
-    }
-
-    await user.save();
   }
 
-  // Generate JWT
-  const accessToken = jwt.sign(
-    { _id: user._id, email: user.email },
-    env.ACCESS_TOKEN_SECRET,
-    { expiresIn: env.ACCESS_TOKEN_EXPIRY },
-  );
-
-  const refreshToken = jwt.sign(
-    { _id: user._id, email: user.email },
-    env.REFRESH_TOKEN_SECRET,
-    {
-      expiresIn: env.REFRESH_TOKEN_EXPIRY,
-    },
-  );
+  const { accessToken, refreshToken } = await startOAuthSession(user);
 
   res.cookie("accessToken", accessToken, {
     httpOnly: true,

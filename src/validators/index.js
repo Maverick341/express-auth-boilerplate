@@ -1,5 +1,10 @@
 import { body, cookie, param, query } from "express-validator";
 
+const passwordValidator = (requiredMessage) => body('password')
+    .isString().withMessage(requiredMessage).bail()
+    .notEmpty().withMessage(requiredMessage).bail()
+    .isLength({ min: 6 }).withMessage("Password should be at least 6 char");
+
 const userRegistrationValidator = () => {
     return [
         body('fullname')
@@ -15,9 +20,7 @@ const userRegistrationValidator = () => {
             .notEmpty().withMessage("username is required")
             .isLength({ min: 3 }).withMessage("username should be at least 3 char")
             .isLength({ max: 13 }).withMessage("username cannot exceed 13 char"),
-        body('password')
-            .notEmpty().withMessage("Password is required")
-            .isLength({ min: 6 }).withMessage("Password should be at least 6 char")
+        passwordValidator("Password is required"),
     ]
 }
 
@@ -43,9 +46,7 @@ const userLoginValidator = () => {
             .trim()
             .notEmpty().withMessage("Email is required")
             .isEmail().withMessage("Email is not valid"),
-        body("password")
-            .notEmpty().withMessage("Password cannot be empty.")
-            .isLength({ min: 6 }).withMessage("Password should be at least 6 char")
+        passwordValidator("Password cannot be empty."),
     ];
 };
 
@@ -94,8 +95,7 @@ const resetPasswordValidator = () => {
             .isString().withMessage('Token must be a string')
             .isLength({ min: 40, max: 80 }) // Typical hex token length (adjust as needed)
             .withMessage('Invalid token format'),
-        body('password')
-            .exists({ checkFalsy: true }).withMessage('You must type a password'),
+        passwordValidator("You must type a password"),
         body('confPassword')
             .exists({ checkFalsy: true }).withMessage('You must type a confirmation password')
             .custom((value, { req }) => value === req.body.password).withMessage("The passwords do not match"),

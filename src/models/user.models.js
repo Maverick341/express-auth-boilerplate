@@ -2,7 +2,7 @@ import mongoose, { Schema } from "mongoose";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
-import { env } from "../config/env";
+import { env } from "../config/env.js";
 
 const userSchema = new Schema({
     avatar: {
@@ -88,16 +88,6 @@ userSchema.pre("save", async function (next) {
     next();
 });
 
-userSchema.pre("save", function (next) {
-    if (this.isNew) {
-        if (this.googleId || this.githubId) {
-            this.isEmailVerified = true;
-        }
-    }
-    next();
-});
-
-
 userSchema.methods.comparePassword = async function (password) {
     return await bcrypt.compare(password, this.password)
 }
@@ -126,6 +116,7 @@ userSchema.methods.generateRefreshToken = function () {
         env.REFRESH_TOKEN_SECRET,
         {
             expiresIn: env.REFRESH_TOKEN_EXPIRY,
+            jwtid: crypto.randomUUID(),
         }
     )
 }
