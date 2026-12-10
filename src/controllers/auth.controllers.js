@@ -598,19 +598,39 @@ const googleCallback = asyncHandler(async (req, res) => {
     });
   }
 
-  const googleProfilePic = decodedToken.picture?.replace(/=s\d+-c$/, "=s256-c");
+  const { sub: googleId, email: googleEmail, email_verified } = decodedToken;
+  if (typeof googleId !== "string" || !googleId.trim()) {
+    throw new ApiError(401, "Invalid ID token", {
+      code: ErrorCodes.INVALID_ID_TOKEN,
+    });
+  }
 
-  const email = decodedToken.email.trim().toLowerCase();
-  const user =
-    (await db.user.findUnique({ where: { googleId: decodedToken.sub } })) ??
-    (await db.user.findUnique({ where: { email } }));
+  const user = await db.user.findUnique({ where: { googleId } });
   if (!user) {
+    const email = typeof googleEmail === "string" ? googleEmail.trim().toLowerCase() : "";
+    if (email_verified !== true || !email) {
+      throw new ApiError(
+        400,
+        "Verify an email address on Google before signing up",
+        { code: ErrorCodes.OAUTH_VERIFIED_EMAIL_REQUIRED },
+      );
+    }
+
+    if (await db.user.findUnique({ where: { email } })) {
+      throw new ApiError(
+        409,
+        "An account already exists for this email. Sign in using your existing method.",
+        { code: ErrorCodes.OAUTH_ACCOUNT_EXISTS },
+      );
+    }
+
     const tempToken = jwt.sign(
       {
-        googleId: decodedToken.sub,
-        email: decodedToken.email,
+        googleId,
+        email,
+        emailVerified: true,
         name: decodedToken.name,
-        url: googleProfilePic,
+        url: decodedToken.picture?.replace(/=s\d+-c$/, "=s256-c"),
       },
       env.TEMP_TOKEN_SECRET,
       { expiresIn: "5m" },
@@ -628,7 +648,7 @@ const googleCallback = asyncHandler(async (req, res) => {
     const refreshToken = generateRefreshToken(user);
     await db.user.update({
       where: { id: user.id },
-      data: { googleId: user.googleId ?? decodedToken.sub, refreshToken },
+      data: { refreshToken },
     });
 
     // Set the JWT tokens in a cookie
@@ -656,7 +676,13 @@ const googleCallback = asyncHandler(async (req, res) => {
 
 const completeGoogleSignup = asyncHandler(async (req, res) => {
   const { username } = req.body;
-  const { email, googleId, name, url } = req.tempUser;
+  const { email, emailVerified, googleId, name, url } = req.tempUser;
+
+  if (emailVerified !== true) {
+    throw new ApiError(401, "Restart Google sign-in to verify your email", {
+      code: ErrorCodes.OAUTH_VERIFIED_EMAIL_REQUIRED,
+    });
+  }
 
   if (typeof username !== "string" || !username.trim()) {
     throw new ApiError(400, "Username is required", {
@@ -759,58 +785,62 @@ const githubCallback = asyncHandler(async (req, res) => {
     },
   });
 
-  const { id, login, email, name, avatar_url } = userInfo.data;
+  const { id, login, name, avatar_url } = userInfo.data;
+  const githubId = String(id);
+  const existingUser = await db.user.findUnique({ where: { githubId } });
+  let account = existingUser;
 
-  const userProfilePic =
-    avatar_url || `https://github.com/identicons/${login}.png`;
-
-  // GitHub sometimes doesn't return email, so you might need a second call:
-  let userEmail = email;
-  if (!userEmail) {
+  if (!account) {
     const emails = await axios.get("https://api.github.com/user/emails", {
       headers: {
         Authorization: `Bearer ${githubAccessToken}`,
       },
     });
-    const primaryEmail = emails.data.find((e) => e.primary && e.verified);
-    userEmail = primaryEmail?.email || `${login}@github.com`;
+    const verifiedEmails = emails.data.filter(
+      ({ email, verified }) =>
+        verified === true && typeof email === "string" && email.trim(),
+    );
+    const verifiedEmail =
+      verifiedEmails.find(({ primary }) => primary) ?? verifiedEmails[0];
+
+    if (!verifiedEmail) {
+      throw new ApiError(
+        400,
+        "Verify an email address on GitHub before signing up",
+        { code: ErrorCodes.OAUTH_VERIFIED_EMAIL_REQUIRED },
+      );
+    }
+
+    const email = verifiedEmail.email.trim().toLowerCase();
+    if (await db.user.findUnique({ where: { email } })) {
+      throw new ApiError(
+        409,
+        "An account already exists for this email. Sign in using your existing method.",
+        { code: ErrorCodes.OAUTH_ACCOUNT_EXISTS },
+      );
+    }
+
+    let username = login.trim().toLowerCase();
+    if (await db.user.findUnique({ where: { username } })) {
+      username = `${username}-${crypto.randomUUID().slice(0, 5)}`;
+    }
+
+    account = { id: crypto.randomUUID(), email, username };
   }
 
-  const githubId = String(id);
-  userEmail = userEmail.trim().toLowerCase();
-  const existingUser =
-    (await db.user.findUnique({ where: { githubId } })) ??
-    (await db.user.findUnique({ where: { email: userEmail } }));
-  let username = existingUser?.username ?? login.trim().toLowerCase();
-  if (
-    !existingUser &&
-    (await db.user.findUnique({ where: { username } }))
-  ) {
-    username = `${username}-${crypto.randomUUID().slice(0, 5)}`;
-  }
-
-  const account = {
-    id: existingUser?.id ?? crypto.randomUUID(),
-    email: existingUser?.email ?? userEmail,
-    username,
-  };
   const accessToken = generateAccessToken(account);
   const refreshToken = generateRefreshToken(account);
   const user = existingUser
     ? await db.user.update({
         where: { id: account.id },
-        data: {
-          githubId: existingUser.githubId ?? githubId,
-          username,
-          refreshToken,
-        },
+        data: { refreshToken },
       })
     : await db.user.create({
         data: {
           ...account,
           githubId,
           fullname: name || login,
-          avatarUrl: userProfilePic,
+          avatarUrl: avatar_url || `https://github.com/identicons/${login}.png`,
           refreshToken,
         },
       });
