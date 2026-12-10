@@ -518,6 +518,23 @@ const updateUserAvatar = asyncHandler(async (req, res) => {
     );
 });
 
+const googleCookieOptions = {
+  httpOnly: true,
+  secure: env.NODE_ENV === "production",
+  sameSite: "lax",
+};
+
+function setGoogleSessionCookies(res, { accessToken, refreshToken }) {
+  res.cookie("accessToken", accessToken, {
+    ...googleCookieOptions,
+    maxAge: 3600000,
+  });
+  res.cookie("refreshToken", refreshToken, {
+    ...googleCookieOptions,
+    maxAge: 86400000,
+  });
+}
+
 const googleLogin = asyncHandler(async (req, res) => {
   const token = req.cookies.accessToken;
   if (token) {
@@ -535,33 +552,45 @@ const googleLogin = asyncHandler(async (req, res) => {
 
   // Store state and nonce in session cookies
   res.cookie("oauth_state", state, {
-    httpOnly: true,
+    ...googleCookieOptions,
     maxAge: 600000,
-    sameSite: "lax",
   });
   res.cookie("oauth_nonce", nonce, {
-    httpOnly: true,
+    ...googleCookieOptions,
     maxAge: 600000,
-    sameSite: "lax",
   });
 
-  const googleAuthUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${env.GOOGLE_CLIENT_ID}&redirect_uri=${env.GOOGLE_REDIRECT_URI}&response_type=code&scope=email%20profile%20openid&state=${state}&nonce=${nonce}`;
-
-  res.redirect(googleAuthUrl);
+  const params = new URLSearchParams({
+    client_id: env.GOOGLE_CLIENT_ID,
+    redirect_uri: env.GOOGLE_REDIRECT_URI,
+    response_type: "code",
+    scope: "email profile openid",
+    state,
+    nonce,
+  });
+  return res.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`);
 });
 
 const googleCallback = asyncHandler(async (req, res) => {
-  const { code, state } = req.query;
+  const { code, state, error } = req.query;
   const savedState = req.cookies.oauth_state;
   const savedNonce = req.cookies.oauth_nonce;
 
-  res.clearCookie("oauth_state");
-  res.clearCookie("oauth_nonce");
+  res.clearCookie("oauth_state", googleCookieOptions);
+  res.clearCookie("oauth_nonce", googleCookieOptions);
 
   if (!state || !savedState || state !== savedState) {
     throw new ApiError(401, "Invalid state parameter", {
       code: ErrorCodes.INVALID_OAUTH_STATE,
     });
+  }
+
+  if (error || typeof code !== "string" || !code.trim()) {
+    throw new ApiError(
+      400,
+      error ? "Google sign-in was denied" : "Missing Google authorization code",
+      { code: ErrorCodes.INVALID_AUTH_CODE },
+    );
   }
 
   // Exchange code for Google tokens
@@ -638,45 +667,28 @@ const googleCallback = asyncHandler(async (req, res) => {
     );
 
     res.cookie("tempToken", tempToken, {
-      httpOnly: true,
-      secure: env.NODE_ENV === "production",
-      maxAge: 5 * 60 * 1000, // 5 min
+      ...googleCookieOptions,
+      maxAge: 5 * 60 * 1000,
     });
 
     return res.redirect(`${env.CLIENT_URL}/complete-profile`);
-  } else {
-    const accessToken = generateAccessToken(user);
-    const refreshToken = generateRefreshToken(user);
-    await db.user.update({
-      where: { id: user.id },
-      data: { refreshToken },
-    });
-
-    // Set the JWT tokens in a cookie
-    res.cookie("accessToken", accessToken, {
-      httpOnly: true,
-      secure: env.NODE_ENV === "production",
-      maxAge: 3600000, // 1 hour
-    });
-
-    res.cookie("refreshToken", refreshToken, {
-      httpOnly: true,
-      secure: env.NODE_ENV === "production",
-      maxAge: 86400000, // 24 hour
-    });
-
-    const response = new ApiResponse(
-      201,
-      toPublicUserJSON(user),
-      "Google Login successful",
-    );
-
-    return res.status(response.statusCode).json(response);
   }
+
+  const accessToken = generateAccessToken(user);
+  const refreshToken = generateRefreshToken(user);
+  await db.user.update({
+    where: { id: user.id },
+    data: { refreshToken },
+  });
+
+  setGoogleSessionCookies(res, { accessToken, refreshToken });
+  return res.redirect(new URL("/", env.CLIENT_URL).href);
 });
 
 const completeGoogleSignup = asyncHandler(async (req, res) => {
-  const { username } = req.body;
+  const username = typeof req.body.username === "string"
+    ? req.body.username.trim().toLowerCase()
+    : "";
   const { email, emailVerified, googleId, name, url } = req.tempUser;
 
   if (emailVerified !== true) {
@@ -685,18 +697,22 @@ const completeGoogleSignup = asyncHandler(async (req, res) => {
     });
   }
 
-  if (typeof username !== "string" || !username.trim()) {
+  if (!username) {
     throw new ApiError(400, "Username is required", {
       code: ErrorCodes.MISSING_FIELDS,
     });
   }
 
-  res.clearCookie("tempToken");
+  if (await db.user.findUnique({ where: { username }, select: { id: true } })) {
+    throw new ApiError(409, "Username already taken", {
+      code: ErrorCodes.USER_ALREADY_EXISTS,
+    });
+  }
 
   const account = {
     id: crypto.randomUUID(),
     email: email.trim().toLowerCase(),
-    username: username.trim().toLowerCase(),
+    username,
   };
   const accessToken = generateAccessToken(account);
   const refreshToken = generateRefreshToken(account);
@@ -710,11 +726,8 @@ const completeGoogleSignup = asyncHandler(async (req, res) => {
     },
   });
 
-  res.cookie("accessToken", accessToken, { httpOnly: true, maxAge: 3600000 });
-  res.cookie("refreshToken", refreshToken, {
-    httpOnly: true,
-    maxAge: 86400000,
-  });
+  res.clearCookie("tempToken", googleCookieOptions);
+  setGoogleSessionCookies(res, { accessToken, refreshToken });
 
   return res
     .status(201)
