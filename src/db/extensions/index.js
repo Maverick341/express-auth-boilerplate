@@ -26,14 +26,10 @@ export const userMutations = {
   query: {
     user: {
       async create({ args, query }) {
-        const { password, username, googleId, githubId } = args.data;
+        const { password, username } = args.data;
 
         if (typeof password === "string") {
           args.data.password = await bcrypt.hash(password, 10);
-        }
-
-        if (googleId || githubId) {
-          args.data.isEmailVerified = true;
         }
 
         if (typeof username === "string") {

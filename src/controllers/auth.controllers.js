@@ -720,6 +720,7 @@ const completeGoogleSignup = asyncHandler(async (req, res) => {
     data: {
       ...account,
       googleId,
+      isEmailVerified: true,
       fullname: name,
       avatarUrl: url,
       refreshToken,
@@ -799,7 +800,12 @@ const githubCallback = asyncHandler(async (req, res) => {
     },
   });
 
-  const { id, login, name, avatar_url } = userInfo.data;
+  const { id, login, name, avatar_url } = userInfo.data ?? {};
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new ApiError(401, "Invalid GitHub user ID", {
+      code: ErrorCodes.OAUTH_LOGIN_FAILED,
+    });
+  }
   const githubId = String(id);
   const existingUser = await db.user.findUnique({ where: { githubId } });
   let account = existingUser;
@@ -853,6 +859,7 @@ const githubCallback = asyncHandler(async (req, res) => {
         data: {
           ...account,
           githubId,
+          isEmailVerified: true,
           fullname: name || login,
           avatarUrl: avatar_url || `https://github.com/identicons/${login}.png`,
           refreshToken,

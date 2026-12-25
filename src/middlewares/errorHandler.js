@@ -4,6 +4,28 @@ import { env } from "../config/env.js";
 import { ApiError } from "../utils/api-error.js";
 import getErrorMessage from "../utils/getErrorMessage.js";
 
+function uniqueUserConflict(err, route) {
+  const isGoogleSignup = route === "/google/completeOAuth";
+  if (isGoogleSignup || route === "/github/callback") {
+    const constraint = err.meta?.driverAdapterError?.cause?.constraint;
+    const fields = constraint?.fields ?? err.meta?.target;
+    const index = constraint?.index ?? err.meta?.target;
+    if (index === "users_email_key" || (Array.isArray(fields) && fields.includes("email"))) {
+      return new ApiError(409, "An account already exists for this email. Sign in using your existing method.", {
+        code: ErrorCodes.OAUTH_ACCOUNT_EXISTS,
+      });
+    }
+    if (index === "users_username_key" || (Array.isArray(fields) && fields.includes("username"))) {
+      return new ApiError(409, "Username already taken", {
+        code: ErrorCodes.USER_ALREADY_EXISTS,
+      });
+    }
+  }
+  return new ApiError(isGoogleSignup ? 409 : 400, "User with email or username already exists", {
+    code: ErrorCodes.USER_ALREADY_EXISTS,
+  });
+}
+
 function errorHandler(err, req, res, next) {
   // If headers are already sent, delegate to the default Express error handler
   if (res.headersSent) {
@@ -12,10 +34,7 @@ function errorHandler(err, req, res, next) {
 
   if (err instanceof Prisma.PrismaClientKnownRequestError) {
     if (err.code === "P2002") {
-      const isGoogleSignup = req.route?.path === "/google/completeOAuth";
-      err = new ApiError(isGoogleSignup ? 409 : 400, "User with email or username already exists", {
-        code: ErrorCodes.USER_ALREADY_EXISTS,
-      });
+      err = uniqueUserConflict(err, req.route?.path);
     } else if (err.code === "P2025") {
       err = new ApiError(400, "User not found", { code: ErrorCodes.USER_NOT_FOUND });
     }
