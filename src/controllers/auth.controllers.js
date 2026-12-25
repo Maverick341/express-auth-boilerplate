@@ -79,7 +79,10 @@ const registerUser = asyncHandler(async (req, res) => {
 
   await user.save();
 
-  const verificationUrl = `${env.BASE_URL}api/v1/users/verifyEmail/${unHashedToken}`;
+  const verificationUrl = new URL(
+    `/api/v1/auth/verifyEmail/${unHashedToken}`,
+    env.BASE_URL,
+  ).href;
 
   await sendMail({
     email: user.email,
@@ -168,17 +171,28 @@ const logoutUser = asyncHandler(async (req, res) => {
     });
   }
 
-  const refreshDecoded = jwt.verify(token, env.REFRESH_TOKEN_SECRET);
-
-  const user = await User.findOne({ _id: refreshDecoded._id });
-
-  if (!user) {
+  let refreshDecoded;
+  try {
+    refreshDecoded = jwt.verify(token, env.REFRESH_TOKEN_SECRET);
+  } catch {
     throw new ApiError(401, "Unauthorized Access", {
       code: ErrorCodes.UNAUTHORIZED_ACCESS,
     });
   }
 
-  user.refreshToken = null;
+  if (
+    typeof refreshDecoded?._id !== "string" ||
+    !/^[a-f0-9]{24}$/i.test(refreshDecoded._id)
+  ) {
+    throw new ApiError(401, "Unauthorized Access", {
+      code: ErrorCodes.UNAUTHORIZED_ACCESS,
+    });
+  }
+
+  await User.updateOne(
+    { _id: refreshDecoded._id, refreshToken: token },
+    { $set: { refreshToken: null } },
+  );
 
   res.cookie("accessToken", "", {
     httpOnly: true,
@@ -205,40 +219,23 @@ const verifyEmail = asyncHandler(async (req, res) => {
 
   const hashedToken = crypto.createHash("sha256").update(token).digest("hex");
 
-  const user = await User.findOne({
-    emailVerificationToken: hashedToken,
-    emailVerificationTokenExpiry: { $gt: Date.now() },
-  });
+  const user = await User.findOneAndUpdate(
+    {
+      emailVerificationToken: hashedToken,
+      emailVerificationTokenExpiry: { $gt: new Date() },
+    },
+    {
+      $set: { isEmailVerified: true },
+      $unset: { emailVerificationToken: "", emailVerificationTokenExpiry: "" },
+    },
+    { new: true },
+  );
 
   if (!user) {
     throw new ApiError(400, "Invalid Token", {
       code: ErrorCodes.TOKEN_INVALID,
     });
   }
-
-  if (user.emailVerificationTokenExpiry < Date.now()) {
-    throw new ApiError(400, "Token has expired", {
-      code: ErrorCodes.TOKEN_EXPIRED,
-    });
-  }
-
-  if (user.isVerified) {
-    return res
-      .status(200)
-      .json(
-        new ApiResponse(
-          200,
-          user.toPublicUserJSON(),
-          "Your email is already verified.",
-        ),
-      );
-  }
-
-  user.isEmailVerified = true;
-  user.emailVerificationToken = undefined;
-  user.emailVerificationTokenExpiry = undefined;
-
-  await user.save();
 
   console.log("User is verified");
 
@@ -265,45 +262,52 @@ const resendVerificationEmail = asyncHandler(async (req, res) => {
     );
   }
 
-  if (user.isEmailVerified) {
-    return res.status(200).json(
-      new ApiResponse(
-        200,
-        {
-          isEmailVerified: user.isEmailVerified,
+  if (!user.isEmailVerified) {
+    const { unHashedToken, hashedToken, tokenExpiry } =
+      user.generateTemporaryToken();
+    console.log(hashedToken);
+
+    const { matchedCount } = await User.updateOne(
+      { _id: user._id, isEmailVerified: { $ne: true } },
+      {
+        $set: {
+          emailVerificationToken: hashedToken,
+          emailVerificationTokenExpiry: tokenExpiry,
         },
-        "Your email is already verified. Please log in",
-      ),
+      },
     );
+    if (matchedCount) {
+      const verificationUrl = new URL(
+        `/api/v1/auth/verifyEmail/${unHashedToken}`,
+        env.BASE_URL,
+      ).href;
+
+      await sendMail({
+        email: user.email,
+        subject: "Verify your email",
+        mailGenContent: emailVerificationMailGenContent(
+          user.username,
+          verificationUrl,
+        ),
+      });
+
+      const response = new ApiResponse(
+        201,
+        user.toPublicUserJSON(),
+        "Verification email sent successfully, check your registered email inbox",
+      );
+
+      return res.status(response.statusCode).json(response);
+    }
   }
 
-  const { unHashedToken, hashedToken, tokenExpiry } =
-    user.generateTemporaryToken();
-  console.log(hashedToken);
-
-  user.emailVerificationToken = hashedToken;
-  user.emailVerificationTokenExpiry = tokenExpiry;
-
-  await user.save({ validateBeforeSave: false });
-
-  const verificationUrl = `${env.BASE_URL}api/v1/users/verifyEmail/${unHashedToken}`;
-
-  await sendMail({
-    email: user.email,
-    subject: "Verify your email",
-    mailGenContent: emailVerificationMailGenContent(
-      user.username,
-      verificationUrl,
+  return res.status(200).json(
+    new ApiResponse(
+      200,
+      { isEmailVerified: true },
+      "Your email is already verified. Please log in",
     ),
-  });
-
-  const response = new ApiResponse(
-    201,
-    user.toPublicUserJSON(),
-    "Verification email sent successfully, check your registered email inbox",
   );
-
-  return res.status(response.statusCode).json(response);
 });
 
 const refreshAccessToken = asyncHandler(async (req, res) => {
@@ -379,7 +383,10 @@ const forgotPasswordRequest = asyncHandler(async (req, res) => {
 
   await user.save();
 
-  const passwordResetUrl = `${env.BASE_URL}api/v1/auth/resetPassword/${unHashedToken}`;
+  const passwordResetUrl = new URL(
+    `/api/v1/auth/resetPassword/${unHashedToken}`,
+    env.BASE_URL,
+  ).href;
 
   await sendMail({
     email: user.email,
@@ -634,6 +641,11 @@ async function startOAuthSession(user) {
   } catch (error) {
     if (error.code === 11000 && error.keyPattern?.email) {
       throw oauthAccountExists();
+    }
+    if (user.googleId && error.code === 11000 && error.keyPattern?.username) {
+      throw new ApiError(409, "Username already taken", {
+        code: ErrorCodes.USER_ALREADY_EXISTS,
+      });
     }
     throw error;
   }
